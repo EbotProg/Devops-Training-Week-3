@@ -40,3 +40,4 @@ Thumbs.db
 
 # --- AWS CLI (in case anything gets configured inside the repo folder) ------
 .aws/
+*-scan.txt
