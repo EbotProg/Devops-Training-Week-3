@@ -1,4 +1,4 @@
-name: Deploy
+name: Build-Scan-Push
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch: # NEW: lets you re-run from the Actions tab ("Run workflow")
 
 concurrency:
-  group: Deploy-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -94,84 +94,37 @@ jobs:
           format: table
           trivyignores: .trivyignore # accepted risks, one CVE per line, each with a reason
 
-      # 3. PUSH: only reached if the scan passed, and only when AWS exists again.
-      #    Week 8's ECR/OIDC role were destroyed, so leave the repo variable
-      #    DEPLOY_ENABLED unset for now; set it to "true" when AWS is rebuilt.
+      # 3. PUSH: only reached if the scan passed (and the repo variable PUSH_ENABLED=true).
+      #    Deploying is no longer this pipeline's job: with GitOps (Week 10) you put
+      #    the new image tag in the chart's values-prod.yaml and ArgoCD deploys it.
       - name: Configure AWS credentials
-        if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+        if: ${{ vars.PUSH_ENABLED == 'true' }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Log in to ECR
-        if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+        if: ${{ vars.PUSH_ENABLED == 'true' }}
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Push scanned image
-        if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+        if: ${{ vars.PUSH_ENABLED == 'true' }}
         run: |
           IMAGE="${{ steps.login-ecr.outputs.registry }}/${{ matrix.repo }}:${{ github.sha }}"
           docker tag "${{ matrix.repo }}:${{ github.sha }}" "$IMAGE"
           docker push "$IMAGE"
           echo "Pushed $IMAGE"
 
-  # ── Week 8 ECS deploy: kept, but OFF until AWS is rebuilt (DEPLOY_ENABLED) ──
-  deploy:
-    name: Deploy ${{ matrix.service }}
-    needs: build-scan-push
-    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
-    runs-on: ubuntu-latest
-    environment: production
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - service: frontend
-            repo: crud-nextjs-frontend
-          - service: backend
-            repo: crud-parse-server-backend
-    steps:
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - uses: aws-actions/amazon-ecr-login@v2
-        id: login-ecr
-
-      - name: Download current task definition
-        run: |
-          aws ecs describe-task-definition \
-            --task-definition "${PROJECT}-${{ matrix.service }}" \
-            --query taskDefinition > task-definition.json
-
-      - name: Render new image into task definition
-        id: render
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: task-definition.json
-          container-name: ${{ matrix.service }}
-          image: ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repo }}:${{ github.sha }}
-
-      - name: Blue/green deploy (ECS built-in)
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.render.outputs.task-definition }}
-          cluster: ${{ env.PROJECT }}-cluster
-          service: ${{ env.PROJECT }}-${{ matrix.service }}
-          wait-for-service-stability: true
-          wait-for-minutes: 20
-
   # ── Notify: now also reports the security gate ─────────────────────
   notify:
-    needs: [lint-test, build-scan-push, deploy]
+    needs: [lint-test, build-scan-push]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Notify Discord
         run: |
           curl -sS -H "Content-Type: application/json" \
-            -d "{\"content\": \"Commit ${{ github.sha }} | lint: ${{ needs.lint-test.result }} | build+security gate: ${{ needs.build-scan-push.result }} | deploy: ${{ needs.deploy.result }}\"}" \
+            -d "{\"content\": \"Commit ${{ github.sha }} | lint: ${{ needs.lint-test.result }} | build+security gate: ${{ needs.build-scan-push.result }} | image tag: ${{ github.sha }}\"}" \
             "${{ secrets.DISCORD_WEBHOOK_URL }}"
